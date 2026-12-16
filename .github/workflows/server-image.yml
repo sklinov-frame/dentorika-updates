@@ -1,0 +1,100 @@
+# Д-092: образ сервера Labdentix для QNAP. Лежить у sklinov-frame/dentorika-updates як .github/workflows/server-image.yml
+# (копія — tools/qnap/server-image.yml у проєкті). Запуск вручну: Actions → «Сервер для QNAP» → випуск, де лежить labdentix-server-*.tgz.
+# Спершу перевірка на Intel/AMD і на ARM (справжній контейнер: перший запуск, Власник за кодом, копія, відновлення, перезапуск),
+# лише потім образ для обох іде в ghcr.io/sklinov-frame/labdentix.
+name: Сервер для QNAP
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Випуск (тег), у якому лежить labdentix-server-*.tgz
+        required: true
+      tags:
+        description: Теги образу через кому (порожньо — версія і latest)
+        required: false
+        default: ''
+permissions:
+  contents: read
+  packages: write
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Пакет сервера
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.release }}" -R "${{ github.repository }}" -p 'labdentix-server-*.tgz'
+          tar xzf labdentix-server-*.tgz
+          cat labdentix-server/VERSION
+      - name: Збірка
+        run: docker build -t labdentix:test labdentix-server
+      - name: Перевірка контейнера
+        run: |
+          set -euo pipefail
+          U=https://127.0.0.1:18443/api/v1
+          mkdir -p backups
+          docker run -d --name lx -p 18443:18443 -v lxdata:/data -v "$PWD/backups:/backups" labdentix:test
+          up() { for i in $(seq 1 120); do curl -skf "$U/health" >/dev/null && return 0; sleep 2; done; docker logs lx; return 1; }
+          up
+          for i in $(seq 1 30); do docker logs lx 2>&1 | grep -q 'Код безпеки:' && break; sleep 1; done
+          docker logs lx
+          code=$(docker logs lx 2>&1 | grep -o 'Код безпеки:  [0-9A-F-]*' | tail -1 | awk '{print $3}' | tr -d '-')
+          test -n "$code"
+          curl -skf "$U/setup" | grep -q '"needed":true'
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"token":"BAD","labName":"CI","fullName":"CI","login":"cilab","password":"Ci-Parol-Dovhyi-2026"}' "$U/setup")" = 403
+          curl -skf -X POST -H 'content-type: application/json' -d "{\"token\":\"$code\",\"labName\":\"CI\",\"fullName\":\"CI\",\"login\":\"cilab\",\"password\":\"Ci-Parol-Dovhyi-2026\"}" "$U/setup" >/dev/null
+          login() { curl -skf -X POST -H 'content-type: application/json' -d '{"login":"cilab","password":"Ci-Parol-Dovhyi-2026"}' "$U/auth/login" | jq -r .token; }
+          tok=$(login)
+          curl -skf -H "authorization: Bearer $tok" "$U/system/server" | tee /dev/stderr | jq -e '.mode == "qnap"'
+          curl -skf -H "authorization: Bearer $tok" "$U/license" | tee /dev/stderr >/dev/null
+          curl -skf -X POST -H "authorization: Bearer $tok" -H 'content-type: application/json' -d '{}' "$U/backups" | tee /dev/stderr >/dev/null
+          ls -la backups backups/db
+          file=$(curl -skf -H "authorization: Bearer $tok" "$U/backups/files" | jq -r '.items[0].file')
+          curl -skf -X POST -H "authorization: Bearer $tok" -H 'content-type: application/json' -d "{\"file\":\"$file\"}" "$U/backups/restore"
+          sleep 5; up
+          tok=$(login)
+          curl -skf -H "authorization: Bearer $tok" "$U/backups/restore-result" | tee /dev/stderr | jq -e '.result.ok == true'
+          docker restart lx; up
+          tok=$(login); test -n "$tok"
+          docker stats --no-stream lx
+          docker stop -t 60 lx
+          docker inspect lx --format 'exit={{.State.ExitCode}}' | tee /dev/stderr | grep -q 'exit=0'
+          docker logs lx 2>&1 | tail -20
+  push:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Пакет сервера
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.release }}" -R "${{ github.repository }}" -p 'labdentix-server-*.tgz'
+          tar xzf labdentix-server-*.tgz
+          v=$(cat labdentix-server/VERSION)
+          img=ghcr.io/${{ github.repository_owner }}/labdentix
+          if [ -n "${{ inputs.tags }}" ]; then t=""; IFS=, read -ra a <<< "${{ inputs.tags }}"; for x in "${a[@]}"; do t="$t,$img:$x"; done; echo "TAGS=${t#,}" >> "$GITHUB_ENV"
+          else echo "TAGS=$img:$v,$img:latest" >> "$GITHUB_ENV"; fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: labdentix-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.title=Labdentix
+            org.opencontainers.image.description=Labdentix — облік зуботехнічної лабораторії (сервер для QNAP)
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
