@@ -41,9 +41,9 @@ jobs:
           docker run -d --name lx -p 18443:18443 -v lxdata:/data -v "$PWD/backups:/backups" labdentix:test
           up() { for i in $(seq 1 120); do curl -skf "$U/health" >/dev/null && return 0; sleep 2; done; docker logs lx; return 1; }
           up
-          for i in $(seq 1 30); do docker logs lx 2>&1 | grep -q 'Код безпеки:' && break; sleep 1; done
+          for i in $(seq 1 30); do docker logs lx 2>&1 | grep -q 'Код першого запуску:' && break; sleep 1; done
           docker logs lx
-          code=$(docker logs lx 2>&1 | grep -o 'Код безпеки:  [0-9A-F-]*' | tail -1 | awk '{print $3}' | tr -d '-')
+          code=$(docker logs lx 2>&1 | grep -o 'Код першого запуску: [0-9A-Fa-f-]*' | tail -1 | awk '{print $4}' | tr -d '-')
           test -n "$code"
           curl -skf "$U/setup" | grep -q '"needed":true'
           test "$(curl -sk -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"token":"BAD","labName":"CI","fullName":"CI","login":"cilab","password":"Ci-Parol-Dovhyi-2026"}' "$U/setup")" = 403
